@@ -1,0 +1,90 @@
+[
+  {
+    "id": "Q001",
+    "question": "Đâu là những vấn đề phù hợp để lựa chọn làm đề tài cho bài văn nghị luận về một vấn đề cần giải quyết trong đời sống học sinh?",
+    "options": {
+      "A": "Vẻ đẹp của thiên nhiên.",
+      "B": "Tình trạng bạo lực học đường và cách ứng xử giữa học sinh với nhau.",
+      "C": "Những thành tựu khoa học – công nghệ trên thế giới.",
+      "D": "Quá trình hình thành và phát triển của một danh lam thắng cảnh."
+    },
+    "answer": "B"
+  },
+  {
+    "id": "Q002",
+    "question": "Khi lựa chọn đề tài nghị luận về một vấn đề trong đời sống học sinh, người viết cần ưu tiên vấn đề nào sau đây?",
+    "options": {
+      "A": "Những vấn đề gần gũi, có thật trong cuộc sống, gắn với trải nghiệm và mối quan tâm của lứa tuổi học sinh.",
+      "B": "Những vấn đề mang tính vĩ mô, vượt xa khả năng nhận thức và tìm hiểu của bản thân.",
+      "C": "Những câu chuyện tưởng tượng.",
+      "D": "Những vấn đề chỉ xuất phát từ suy nghĩ chủ quan, thiếu cơ sở thực tiễn."
+    },
+    "answer": "A"
+  },
+  {
+    "id": "Q003",
+    "question": "Khi chuẩn bị nội dung cho bài nói về một vấn đề cần giải quyết trong đời sống, người nói cần xác định những nội dung nào sau đây?",
+    "options": {
+      "A": "Lí do lựa chọn vấn đề, lí lẽ và bằng chứng thuyết phục, hướng giải quyết và ý nghĩa của việc bàn luận.",
+      "B": "Nguồn gốc của vấn đề, số lượng người tham gia và những câu chuyện có liên quan.",
+      "C": "Cảm xúc cá nhân, sở thích riêng và những nhận xét chủ quan của người nói.",
+      "D": "Thời gian trình bày, trang phục và cách sắp xếp vị trí của người nghe."
+    },
+    "answer": "A"
+  },
+  {
+    "id": "Q004",
+    "question": "Vì sao khi trình bày ý kiến về một vấn đề trong đời sống, người nói cần đưa ra lí lẽ và bằng chứng cụ thể?",
+    "options": {
+      "A": "Để làm cho bài nói có nhiều nội dung hơn.",
+      "B": "Để thể hiện khả năng sử dụng ngôn ngữ của bản thân.",
+      "C": "Để làm sáng tỏ ý kiến, tăng sức thuyết phục và giúp người nghe hiểu, đồng tình với quan điểm được trình bày.",
+      "D": "Để đề xuất những hướng giải quyết cho vấn đề."
+    },
+    "answer": "C"
+  },
+  {
+    "id": "Q005",
+    "question": "Bố cục của một bài nói trình bày ý kiến về một vấn đề cần giải quyết trong đời sống thường gồm những phần nào?",
+    "options": {
+      "A": "Giới thiệu vấn đề – Kể lại câu chuyện – Nêu cảm nghĩ cá nhân.",
+      "B": "Mở đầu – Triển khai – Kết thúc.",
+      "C": "Nêu vấn đề – Phân tích nhân vật – Rút ra bài học.",
+      "D": "Mở đầu – Miêu tả sự việc – Đưa ra nhận xét."
+    },
+    "answer": "B"
+  },
+  {
+    "id": "Q006",
+    "question": "Trong phần triển khai của bài nói, người trình bày cần thực hiện những yêu cầu nào sau đây?",
+    "options": {
+      "A": "Chỉ giới thiệu vấn đề và chia sẻ cảm xúc cá nhân.",
+      "B": "Kể lại một câu chuyện có liên quan.",
+      "C": "Nêu lí do lựa chọn vấn đề, trình bày ý kiến bằng lí lẽ, bằng chứng và đề xuất giải pháp khả thi.",
+      "D": "Khẳng định ý nghĩa vấn đề, gửi lời chào và xin ý kiến nhận xét của người nghe."
+    },
+    "answer": "C"
+  },
+  {
+    "id": "Q007",
+    "question": "Khi trình bày ý kiến trước tập thể, người nói cần chú ý điều gì?",
+    "options": {
+      "A": "Nói thật nhanh để tiết kiệm thời gian.",
+      "B": "Nói to, rõ ràng, mạch lạc.",
+      "C": "Nói nhỏ để tạo sự chú ý.",
+      "D": "Đọc nguyên văn nội dung đã chuẩn bị."
+    },
+    "answer": "B"
+  },
+  {
+    "id": "Q008",
+    "question": "Yếu tố nào sau đây không phải là phương tiện hỗ trợ phù hợp khi trình bày bài nói?",
+    "options": {
+      "A": "Tranh ảnh minh họa.",
+      "B": "Video clip.",
+      "C": "Điệu bộ, cử chỉ, nét mặt.",
+      "D": "Sử dụng điện thoại để nhắn tin riêng."
+    },
+    "answer": "D"
+  }
+]
