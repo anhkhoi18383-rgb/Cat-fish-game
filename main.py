@@ -270,7 +270,6 @@ def _start_match_locked() -> tuple[bool, str]:
         "answer_team": None,
         "tried_teams": set(),
         "question": None,
-        "question_seq": 0,
         "question_deadline": 0.0,
         "steal_deadline": 0.0,
         "cards_offered": [],
