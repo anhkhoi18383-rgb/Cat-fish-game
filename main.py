@@ -96,6 +96,7 @@ game: dict[str, Any] = {
     "answer_team": None,
     "tried_teams": set(),
     "question": None,
+    "question_seq": 0,
     "question_deadline": 0.0,
     "steal_deadline": 0.0,
     "cards_offered": [],
@@ -207,6 +208,7 @@ def _public_state_locked() -> dict[str, Any]:
         "tried_teams": sorted(game["tried_teams"]),
         "question": ({"id": game["question"]["id"], "question": game["question"]["question"],
                       "options": dict(game["question"]["options"])} if game["question"] else None),
+        "question_seq": game["question_seq"],
         "cards_offered": [{k: card[k] for k in ("id", "label", "description", "needs_target")} for card in game["cards_offered"]],
         "card_owner": game["card_owner"],
         "buzz_team": game["buzz_team"] if now < game["buzz_until"] else None,
@@ -268,6 +270,7 @@ def _start_match_locked() -> tuple[bool, str]:
         "answer_team": None,
         "tried_teams": set(),
         "question": None,
+        "question_seq": 0,
         "question_deadline": 0.0,
         "steal_deadline": 0.0,
         "cards_offered": [],
@@ -303,13 +306,16 @@ def _start_question_locked(team_id: int, now: float) -> bool:
     if question is None:
         game["message"] = "KHÔNG TÌM THẤY CÂU HỎI HỢP LỆ."
         return False
+    from_steal = game["phase"] == "steal"
+    game["question_seq"] += 1
     game["answer_team"] = team_id
     game["question"] = question
     game["question_deadline"] = now + ANSWER_TIME_LIMIT
     game["steal_deadline"] = 0.0
     game["phase"] = "question"
-    game["buzz_team"] = None
-    game["buzz_until"] = 0.0
+    # Lock the steal to the first team whose bell reaches the server.
+    game["buzz_team"] = team_id if from_steal else None
+    game["buzz_until"] = now + ANSWER_TIME_LIMIT if from_steal else 0.0
     game["message"] = f"ĐỘI {team_id}: TRẢ LỜI TRONG {int(ANSWER_TIME_LIMIT)} GIÂY!"
     return True
 
@@ -395,17 +401,90 @@ HTML = r"""<!doctype html>
 <title>CAT FISH GAME — Người chơi</title>
 <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
 <style>
-:root{color-scheme:dark;--bg:#111b2b;--panel:#1b2b43;--gold:#ffd477;--muted:#a9bad0}
-*{box-sizing:border-box} body{margin:0;min-height:100vh;padding:18px 14px 28px;background:radial-gradient(ellipse at top,#2b4764 0,#17263b 48%,#101827 100%);font-family:system-ui,Arial,sans-serif;color:#f7f9fc;text-align:center}
-main{width:min(100%,520px);margin:auto}h1{margin:8px 0 3px;color:var(--gold);font-size:clamp(25px,6vw,36px);letter-spacing:1px} .sub{color:#c4d2e2;margin:0 0 15px;font-size:13px}
-.panel{background:#ffffff0d;border:1px solid #ffffff24;border-radius:22px;padding:17px;margin:12px 0;box-shadow:0 12px 30px #0003;backdrop-filter:blur(8px)}
-.connection{font-size:13px;color:#a9bad0;margin:0 0 12px}.connection.ok{color:#76e8ad}.connection.bad{color:#ff9292}
-.status{font-weight:800;font-size:20px;color:#ffe09a;margin:5px 0}.message{min-height:42px;display:grid;place-items:center;color:#d3e8ff;font-size:14px;line-height:1.45;margin:12px 0 0}
-.teams{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:12px}.team{border:2px solid var(--c);background:color-mix(in srgb,var(--c) 18%,#17243a);color:white;padding:13px 8px;border-radius:15px;font-weight:800;font-size:15px}.team small{display:block;font-weight:500;font-size:11px;opacity:.85;margin-top:4px}.team:disabled{opacity:.42;filter:grayscale(.5)}
-.name{width:100%;padding:13px;border-radius:12px;border:1px solid #ffffff35;background:#101a2b;color:white;font-size:16px;margin:8px 0 5px;outline:none}.primary,.secondary,.action{width:100%;border:0;border-radius:15px;padding:16px 12px;margin:7px 0;font-weight:850;font-size:19px;touch-action:manipulation;cursor:pointer}.primary{background:linear-gradient(135deg,#42dfa0,#159b70);color:#052d20;box-shadow:0 4px 0 #08724f}.secondary{background:#314966;color:#fff;font-size:15px}.actions{display:grid;grid-template-columns:1fr 1fr;gap:9px}.action{min-height:85px;margin:4px 0;font-size:18px}.claim{background:linear-gradient(135deg,#44d99a,#159a68);color:#052a1d;box-shadow:0 4px 0 #08734c}.bell{background:linear-gradient(135deg,#ff8796,#df405c);color:white;box-shadow:0 4px 0 #9e2841}.primary:active,.action:active,.secondary:active{transform:translateY(3px);box-shadow:none}.hidden{display:none!important}
-.info{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin-top:13px}.stat{background:#ffffff0c;border-radius:12px;padding:10px 5px}.stat b{display:block;font-size:21px;color:var(--gold)}.stat span{font-size:11px;color:var(--muted)}
-.teamlist{display:grid;gap:7px;text-align:left;margin-top:12px}.teamrow{display:flex;justify-content:space-between;gap:8px;align-items:center;background:#ffffff0b;padding:9px 11px;border-radius:11px;font-size:13px}.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:#67778c}.dot.on{background:#45d99a}.dot.ready{background:#ffd477}.foot{font-size:11px;color:#9fb1c7;line-height:1.5;margin:15px 5px}.quiz{margin-top:14px;padding:13px;border-radius:15px;background:#111d30;border:1px solid #ffd47755;text-align:left}.quiz h3{color:#ffd477;margin:0 0 8px;font-size:15px}.quiz p{font-weight:700;line-height:1.4;margin:8px 0 12px}.option{display:block;width:100%;text-align:left;margin:6px 0;padding:11px;border-radius:11px;border:1px solid #ffffff30;background:#263b57;color:#fff;font-size:14px}.option:disabled{opacity:.5}.cards{display:grid;grid-template-columns:1fr;gap:8px;margin-top:10px}.cardbtn{background:linear-gradient(135deg,#5b3d91,#342454);border:1px solid #c9a8ff;color:white;border-radius:13px;padding:13px;text-align:left}.cardbtn b{display:block;color:#ffe18b;margin-bottom:4px}.cardbtn small{color:#e4d7ff}.target{width:100%;padding:10px;border-radius:10px;background:#17243a;color:white;border:1px solid #ffffff40;margin-top:9px}
-@media(max-width:360px){.actions{grid-template-columns:1fr}.action{min-height:65px}.teams{gap:7px}}
+:root{
+  color-scheme:dark;--ink:#f5f8ff;--muted:#a9bdd5;--gold:#ffd477;
+  --ocean:#0b1728;--panel:rgba(20,38,61,.88);--line:rgba(190,220,255,.16);
+}
+*{box-sizing:border-box}
+html{min-height:100%;background:var(--ocean)}
+body{
+  position:relative;isolation:isolate;margin:0;min-height:100vh;padding:26px 15px 34px;
+  overflow-x:hidden;color:var(--ink);text-align:center;
+  background:radial-gradient(ellipse at 50% -12%,#355c7d 0%,#1b3856 35%,#10243b 68%,#091526 100%);
+  font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",Arial,sans-serif;
+}
+body:before,body:after{content:"";position:fixed;z-index:-1;pointer-events:none;border-radius:50%;filter:blur(2px)}
+body:before{width:340px;height:340px;left:-180px;top:18%;background:radial-gradient(circle,#39b6d522,transparent 70%)}
+body:after{width:420px;height:420px;right:-230px;bottom:2%;background:radial-gradient(circle,#8b75ff20,transparent 70%)}
+main{width:min(100%,560px);margin:auto}
+h1{margin:3px 0 5px;color:#ffe3a2;font-size:clamp(28px,6vw,39px);line-height:1.12;letter-spacing:1.2px;text-shadow:0 4px 24px #ffc96d35}
+.sub{color:#c6d9ec;margin:0 0 19px;font-size:12px;font-weight:800;letter-spacing:2px}
+.panel{
+  position:relative;overflow:hidden;padding:20px;margin:12px 0;
+  border:1px solid var(--line);border-radius:26px;
+  background:linear-gradient(155deg,rgba(30,55,82,.94),rgba(12,27,47,.94));
+  box-shadow:0 22px 55px #02091670,inset 0 1px #ffffff12;
+  backdrop-filter:blur(14px);
+}
+.panel:before{content:"";position:absolute;inset:0 12% auto;height:1px;background:linear-gradient(90deg,transparent,#c8e6ff66,transparent)}
+.connection{display:inline-flex;align-items:center;justify-content:center;min-height:31px;margin:0 0 12px;padding:6px 12px;border-radius:99px;background:#081729aa;color:#b5c8de;font-size:12px;font-weight:700}
+.connection.ok{color:#82f1bd;background:#0c382f88}.connection.bad{color:#ffadb0;background:#481f3188}
+.status{font-weight:900;font-size:clamp(19px,4vw,23px);color:var(--gold);margin:2px 0 8px;text-shadow:0 2px 16px #ffc85c25}
+.message{min-height:48px;display:grid;place-items:center;padding:10px 13px;border:1px solid #ffffff12;border-radius:15px;background:#08192b99;color:#d9eaff;font-size:13px;font-weight:650;line-height:1.5;margin:14px 0 0}
+#choose>p{color:#c3d5e8;font-size:13px;margin:8px 0}
+.teams{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:13px}
+.team{
+  position:relative;overflow:hidden;min-height:82px;border:1px solid color-mix(in srgb,var(--c) 70%,white 10%);
+  background:linear-gradient(145deg,color-mix(in srgb,var(--c) 28%,#152b44),#12223a);
+  color:#fff;padding:13px 8px;border-radius:17px;font-size:15px;font-weight:900;
+  box-shadow:inset 0 1px #ffffff18,0 7px 16px #02091430;
+  transition:transform .16s ease,border-color .16s ease,filter .16s ease;
+}
+.team:after{content:"";position:absolute;width:80px;height:80px;border-radius:50%;right:-32px;top:-38px;background:#ffffff0d}
+.team small{position:relative;display:block;font-weight:600;font-size:11px;opacity:.88;margin-top:6px}
+.team:not(:disabled):hover{transform:translateY(-2px);border-color:var(--c);filter:brightness(1.13)}
+.name{width:100%;padding:14px 15px;border-radius:14px;border:1px solid #ffffff29;background:#08182a;color:white;font-size:16px;margin:9px 0 5px;outline:none;transition:border-color .18s,box-shadow .18s}
+.name:focus{border-color:#7fcaff;box-shadow:0 0 0 3px #71c7ff22}
+.primary,.secondary,.action{width:100%;border:0;border-radius:16px;padding:16px 12px;margin:8px 0;font-weight:900;touch-action:manipulation;cursor:pointer;transition:transform .15s ease,filter .15s ease,box-shadow .15s ease}
+.primary{background:linear-gradient(135deg,#62f0b3,#1cb982);color:#063522;font-size:17px;box-shadow:0 5px 0 #08734f,0 13px 25px #0d9e7130}
+.secondary{background:linear-gradient(135deg,#334e6c,#233c59);color:#e6f2ff;font-size:13px;border:1px solid #ffffff18}
+.actions{display:grid;grid-template-columns:1fr 1fr;gap:11px;margin:10px 0 2px}
+.action{min-height:96px;margin:4px 0;font-size:17px;line-height:1.45}
+.claim{background:linear-gradient(145deg,#5af0b0,#0d9b70);color:#052e20;box-shadow:0 5px 0 #08734c,0 13px 24px #0b9c6d30}
+.bell{background:linear-gradient(145deg,#ff9ca8,#de4567);color:#fff;box-shadow:0 5px 0 #962f49,0 13px 24px #cb3b5b35}
+.primary:not(:disabled):hover,.action:not(:disabled):hover,.secondary:not(:disabled):hover{filter:brightness(1.08);transform:translateY(-2px)}
+.primary:active,.action:active,.secondary:active{transform:translateY(3px);box-shadow:none}
+button:disabled{cursor:not-allowed;opacity:.36;filter:grayscale(.7);box-shadow:none}
+button:focus-visible{outline:3px solid #fff2a7;outline-offset:3px}
+.hidden{display:none!important}
+.info{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:13px 0 6px}
+.stat{background:linear-gradient(145deg,#ffffff12,#ffffff06);border:1px solid #ffffff10;border-radius:15px;padding:11px 5px}
+.stat b{display:block;font-size:22px;color:var(--gold);font-variant-numeric:tabular-nums}
+.stat span{font-size:10px;font-weight:800;letter-spacing:.5px;color:var(--muted)}
+.teamlist{display:grid;gap:8px;text-align:left;margin-top:14px}
+.teamrow{display:flex;justify-content:space-between;gap:8px;align-items:center;background:#ffffff09;border:1px solid #ffffff0c;padding:11px 12px;border-radius:13px;font-size:12px}
+.teamrow span:first-child{font-weight:750;color:#e4effb}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:7px;background:#718096;box-shadow:0 0 0 3px #71809622}
+.dot.on{background:#45e3a3;box-shadow:0 0 0 3px #45e3a322}.dot.ready{background:#ffd477;box-shadow:0 0 0 3px #ffd47722}
+.foot{font-size:11px;color:#9fb5cd;line-height:1.65;margin:16px 8px}
+.quiz{margin-top:16px;padding:16px;border-radius:18px;background:linear-gradient(145deg,#0a1d32,#102844);border:1px solid #f5ce7650;text-align:left;box-shadow:inset 0 1px #ffffff0d}
+.quiz h3{color:#ffdc91;margin:0 0 10px;font-size:13px;letter-spacing:.8px}
+.quiz p{font-weight:800;line-height:1.55;margin:8px 0 13px;color:#f3f7fc;font-size:14px}
+.option{display:block;width:100%;text-align:left;margin:8px 0;padding:13px 14px;border-radius:13px;border:1px solid #ffffff20;background:linear-gradient(120deg,#294766,#203953);color:#f5f9ff;font-size:13px;line-height:1.45;transition:background .15s,border-color .15s}
+.option:not(:disabled):hover{border-color:#8fd5ff;background:#2c5273}
+.option:disabled{opacity:.65}
+.cards{display:grid;grid-template-columns:1fr;gap:9px;margin-top:11px}
+.cardbtn{background:linear-gradient(135deg,#644d9b,#302552);border:1px solid #c9a8ff80;color:white;border-radius:15px;padding:15px;text-align:left;box-shadow:inset 0 1px #ffffff18}
+.cardbtn b{display:block;color:#ffe39c;margin-bottom:5px;font-size:13px}
+.cardbtn small{color:#e5dafa;line-height:1.45}
+.target{width:100%;padding:11px;border-radius:12px;background:#172b43;color:white;border:1px solid #ffffff40;margin-top:9px}
+@media(max-width:380px){
+  body{padding:18px 10px 25px}.panel{padding:15px;border-radius:21px}
+  .teams{gap:8px}.team{min-height:76px;font-size:14px}.action{min-height:78px;font-size:15px}
+  .stat span{font-size:9px}.teamrow{font-size:11px}
+}
+@media(prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important}}
+
 </style>
 </head>
 <body><main>
@@ -464,7 +543,7 @@ function joinTeam(team){
 }
 function toggleReady(){ socket.emit('ready_toggle'); }
 function sendAction(action){ if(myTeam) socket.emit('player_action',{action}); }
-function answerQuestion(choice){ socket.emit('answer_question',{choice}); }
+function answerQuestion(choice, questionId, questionSeq){ socket.emit('answer_question',{choice,question_id:questionId,question_seq:questionSeq}); }
 function chooseCard(cardId){ socket.emit('choose_card',{card_id:cardId}); }
 function chooseTarget(team){ socket.emit('choose_card',{card_id:'minus1',target_team:Number(team)}); }
 function leaveTeam(){ socket.emit('leave_team'); }
@@ -520,12 +599,12 @@ function renderState(data){
  $('questionBox').classList.toggle('hidden',!isQuestion);
  if(isQuestion){
    $('quizTitle').textContent=(data.answer_team===myTeam?'⏱ ĐẾN LƯỢT ĐỘI BẠN':'ĐỘI '+data.answer_team+' ĐANG TRẢ LỜI')+' · '+data.remaining_seconds+' GIÂY';
-   const questionKey=data.question.id+'-'+data.answer_team;
+   const questionKey=[data.fish&&data.fish.id,data.question_seq,data.question.id,data.answer_team].join('-');
    if(lastQuestionKey!==questionKey){
      lastQuestionKey=questionKey;$('questionText').textContent=data.question.question;$('questionOptions').innerHTML='';
      for(const [key,value] of Object.entries(data.question.options)){
        const b=document.createElement('button');b.className='option';b.textContent=key+'. '+value;
-       b.disabled=data.answer_team!==myTeam;b.onclick=()=>answerQuestion(key);$('questionOptions').append(b);
+       b.disabled=data.answer_team!==myTeam;b.onclick=()=>{answerQuestion(key,data.question.id,data.question_seq);for(const option of $('questionOptions').children)option.disabled=true;};$('questionOptions').append(b);
      }
    }
  }else{lastQuestionKey='';}
@@ -704,8 +783,10 @@ def on_player_action(data: Any):
                 feedback = "Đã hết thời gian cướp cá."
             else:
                 teams[team_id]["last_action_at"] = now
-                _start_question_locked(team_id, now)
-                feedback = f"🔔 ĐỘI {team_id} NHANH NHẤT! ĐỘI BẠN ĐƯỢC QUYỀN TRẢ LỜI!"
+                if _start_question_locked(team_id, now):
+                    feedback = f"🔔 ĐỘI {team_id} NHANH NHẤT! ĐỘI BẠN ĐƯỢC QUYỀN TRẢ LỜI!"
+                else:
+                    feedback = game["message"]
 
     socketio.emit("action_feedback", feedback, to=request.sid)
     broadcast_state()
@@ -716,11 +797,16 @@ def on_answer_question(data: Any):
     if not isinstance(data, dict):
         return
     choice = str(data.get("choice", "")).strip().upper()
+    question_id = str(data.get("question_id", ""))[:80]
+    question_seq = data.get("question_seq")
     now = time.monotonic()
     with state_lock:
         team_id = _find_team_by_sid_locked(request.sid)
         if team_id is None or game["phase"] != "question" or game["answer_team"] != team_id:
             feedback = "Đội bạn hiện không có quyền trả lời câu hỏi."
+        elif (game["question"] is None or question_id != game["question"]["id"]
+              or type(question_seq) is not int or question_seq != game["question_seq"]):
+            feedback = "Câu hỏi đã thay đổi. Hãy chọn đáp án của câu hỏi hiện tại."
         elif now >= game["question_deadline"]:
             _open_steal_window_locked(team_id, now, f"ĐỘI {team_id} ĐÃ HẾT GIỜ!")
             feedback = "Đã hết 5 giây trả lời. Các đội khác có thể ấn chuông!"
@@ -925,16 +1011,19 @@ def rounded_rect(rect: pygame.Rect, color: tuple[int, int, int], radius: int = 1
 
 
 def draw_background() -> None:
+    # Deep-ocean gradient with soft bubbles; the wooden table remains the arena focal point.
     for y in range(HEIGHT):
         ratio = y / max(1, HEIGHT)
-        color = (int(32 + ratio * 20), int(22 + ratio * 12), int(20 + ratio * 8))
+        color = (int(12 + ratio * 12), int(38 + ratio * 24), int(65 + ratio * 28))
         pygame.draw.line(screen, color, (0, y), (WIDTH, y))
-    # Subtle wooden planks and grain; purely decorative.
-    for x in range(0, WIDTH, 150):
-        pygame.draw.line(screen, (65, 42, 34), (x, 0), (x - 18, HEIGHT), 2)
-        pygame.draw.line(screen, (75, 48, 37), (x + 8, 0), (x - 10, HEIGHT), 1)
-    for y in (130, 390, 650):
-        pygame.draw.line(screen, (72, 45, 35), (0, y), (WIDTH, y + 5), 1)
+    tick = pygame.time.get_ticks() // 35
+    for i in range(22):
+        x = (i * 173 + 37) % WIDTH
+        y = (i * 97 + tick * (1 + i % 2)) % HEIGHT
+        radius = 2 + (i % 4)
+        pygame.draw.circle(screen, (71, 133, 164), (x, y), radius, 1)
+    pygame.draw.ellipse(screen, (24, 77, 103), (-180, 670, 520, 210), 2)
+    pygame.draw.ellipse(screen, (24, 77, 103), (830, 700, 620, 190), 2)
 
 
 def draw_mascot(x: int, y: int, team_id: int) -> None:
@@ -949,6 +1038,14 @@ def draw_mascot(x: int, y: int, team_id: int) -> None:
     pygame.draw.ellipse(screen, (35, 38, 48), (x + 9, y - 7, 7, 13))
     pygame.draw.polygon(screen, (237, 111, 133), [(x, y + 8), (x - 5, y + 3), (x + 5, y + 3)])
     pygame.draw.arc(screen, (95, 57, 52), (x - 8, y + 8, 16, 13), 0, math.pi, 2)
+    # Bright cheeks, eye highlights and whiskers make each team mascot easier to read.
+    pygame.draw.circle(screen, (255, 164, 165), (x - 25, y + 12), 6)
+    pygame.draw.circle(screen, (255, 164, 165), (x + 25, y + 12), 6)
+    pygame.draw.circle(screen, (255, 255, 255), (x - 14, y - 8), 2)
+    pygame.draw.circle(screen, (255, 255, 255), (x + 11, y - 8), 2)
+    for side in (-1, 1):
+        pygame.draw.line(screen, (255, 236, 215), (x + side * 27, y + 12), (x + side * 46, y + 7), 2)
+        pygame.draw.line(screen, (255, 236, 215), (x + side * 27, y + 17), (x + side * 47, y + 19), 2)
     # Team-specific accessory.
     if team_id == 1:
         pygame.draw.circle(screen, (255, 80, 100), (x - 26, y - 29), 7)
@@ -970,7 +1067,9 @@ def draw_team_card(team_id: int, cx: int, cy: int, state: dict[str, Any]) -> Non
     team_state = state["teams"][team_id]
     card = pygame.Rect(cx - 115, cy - 42, 230, 116)
     is_buzzing = team_state["buzzing"]
-    rounded_rect(card, info["dark"], 22, (255, 221, 139) if is_buzzing else info["color"], 4 if is_buzzing else 2)
+    shadow = card.move(0, 7)
+    pygame.draw.rect(screen, (7, 19, 31), shadow, border_radius=22)
+    rounded_rect(card, info["dark"], 22, (255, 230, 151) if is_buzzing else info["color"], 5 if is_buzzing else 2)
     draw_mascot(cx, cy - 88, team_id)
     draw_text(info["name"], font_medium, (255, 255, 255), cx, cy - 16)
     online_text = "ONLINE" if team_state["online"] else ("ĐANG KẾT NỐI LẠI" if team_state["occupied"] else "OFFLINE")
@@ -1009,7 +1108,14 @@ def draw_fish(fish: dict[str, Any] | None) -> None:
     pygame.draw.polygon(screen, color, [(x - 33, y), (x - 66, y - 25), (x - 66, y + 25)])
     pygame.draw.ellipse(screen, color, (x - 42, y - 27, 86, 54))
     pygame.draw.ellipse(screen, (255, 255, 255), (x - 26, y - 19, 35, 10))
-    pygame.draw.circle(screen, (27, 35, 45), (x + 24, y - 7), 5)
+    # Extra fins, gills and scale marks give the fish a clearer, friendlier silhouette.
+    pygame.draw.polygon(screen, tuple(max(0, c - 12) for c in color), [(x - 5, y - 24), (x + 7, y - 47), (x + 24, y - 23)])
+    pygame.draw.polygon(screen, tuple(max(0, c - 18) for c in color), [(x - 7, y + 22), (x + 10, y + 43), (x + 23, y + 20)])
+    pygame.draw.circle(screen, (27, 35, 45), (x + 24, y - 7), 6)
+    pygame.draw.circle(screen, (255, 255, 255), (x + 26, y - 9), 2)
+    pygame.draw.arc(screen, (255, 255, 255), (x + 28, y + 1, 11, 8), 0.2, 2.4, 2)
+    pygame.draw.arc(screen, tuple(max(0, c - 25) for c in color), (x - 12, y - 17, 25, 35), -1.1, 1.1, 2)
+    pygame.draw.arc(screen, tuple(max(0, c - 25) for c in color), (x + 3, y - 16, 25, 34), -1.1, 1.1, 2)
     if fish_type == "lucky":
         pygame.draw.circle(screen, (255, 245, 255), (x, y - 65), 22, 3)
         draw_text("★", font_title, (255, 255, 255), x, y - 65)
@@ -1073,15 +1179,15 @@ def draw_game() -> None:
     state = get_game_state()
     draw_background()
     # Header.
-    pygame.draw.rect(screen, (22, 24, 32), (0, 0, WIDTH, 100))
-    pygame.draw.line(screen, (219, 174, 93), (0, 99), (WIDTH, 99), 2)
-    draw_text("CAT FISH GAME", font_title, (255, 215, 125), WIDTH // 2, 35)
-    draw_text("4 ĐỘI  •  1 BÀN CHƠI  •  AI NHANH HƠN?", font_small, (205, 218, 232), WIDTH // 2, 76)
+    pygame.draw.rect(screen, (9, 25, 43), (0, 0, WIDTH, 100))
+    pygame.draw.line(screen, (106, 187, 213), (0, 99), (WIDTH, 99), 2)
+    draw_text("CAT FISH GAME", font_title, (255, 222, 147), WIDTH // 2, 35)
+    draw_text("🐱  4 ĐỘI  •  1 BÀN CHƠI  •  AI NHANH HƠN?  🐟", font_small, (204, 229, 241), WIDTH // 2, 76)
 
     draw_table()
     draw_team_card(1, WIDTH // 2, 188, state)
     draw_team_card(2, 1020, 405, state)
-    draw_team_card(3, WIDTH // 2, 683, state)
+    draw_team_card(3, WIDTH // 2, 625, state)
     draw_team_card(4, 260, 405, state)
     draw_fish(state["fish"])
     draw_center_prompt(state)
@@ -1092,11 +1198,11 @@ def draw_game() -> None:
               (255, 226, 166), WIDTH // 2, 542)
 
     # Bottom message strip.
-    rounded_rect(pygame.Rect(235, 747, 810, 42), (19, 25, 33), 13, (224, 177, 104), 2)
+    rounded_rect(pygame.Rect(235, 718, 810, 42), (11, 28, 45), 13, (106, 187, 213), 2)
     message = state["message"]
     if len(message) > 76:
         message = message[:73] + "..."
-    draw_text(message, font_small, (255, 225, 162), WIDTH // 2, 768)
+    draw_text(message, font_small, (255, 231, 185), WIDTH // 2, 739)
 
     # Host controls and online count.
     draw_text(f"ONLINE: {state['online_count']}/4", font_tiny, (184, 232, 206), 18, 112, center=False)
