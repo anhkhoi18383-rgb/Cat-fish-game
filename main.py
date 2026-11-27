@@ -19,6 +19,7 @@ import math
 import os
 import random
 import secrets
+import socket
 import threading
 import time
 from pathlib import Path
@@ -982,231 +983,854 @@ def update_game(now: float) -> bool:
 
 pygame.init()
 pygame.display.set_caption("CAT FISH GAME — Multiplayer Host")
-screen = pygame.display.set_mode((WIDTH, HEIGHT))
+try:
+    screen = pygame.display.set_mode((WIDTH, HEIGHT), getattr(pygame, "SCALED", 0) | pygame.RESIZABLE)
+except pygame.error:
+    screen = pygame.display.set_mode((WIDTH, HEIGHT))
 clock = pygame.time.Clock()
 
-font_title = pygame.font.SysFont("arial", 40, bold=True)
-font_big = pygame.font.SysFont("arial", 27, bold=True)
-font_medium = pygame.font.SysFont("arial", 20, bold=True)
-font_small = pygame.font.SysFont("arial", 15)
-font_tiny = pygame.font.SysFont("arial", 12)
+FONT_NAMES = "segoeui,helveticaneue,arial,dejavusans,liberationsans,notosans,freesans"
+
+
+def make_font(size: int, bold: bool = False) -> pygame.font.Font:
+    return pygame.font.SysFont(FONT_NAMES, size, bold=bold)
+
+
+font_huge = make_font(150, True)
+font_score = make_font(38, True)font_title = make_font(46, True)
+font_big = make_font(32, True)
+font_medium = make_font(23, True)
+font_body = make_font(20)
+font_small = make_font(17, True)
+font_tiny = make_font(13)
+font_tag = make_font(13, True)
+
+GOLD = (255, 214, 120)
+INK = (245, 248, 255)
+MUTED = (170, 192, 216)
+DARK_INK = (22, 26, 38)
+HEADER_H = 84
+TABLE_CENTER = (640, 418)
+POND_SIZE = (380, 200)
+SEATS = {1: (640, 150), 2: (1120, 418), 3: (640, 672), 4: (160, 418)}
+CARD_W, CARD_H = 300, 112
+PHASE_COLORS = {
+    "waiting": (110, 170, 230), "countdown": (255, 190, 90), "playing": (80, 220, 160),
+    "question": (255, 214, 120), "steal": (255, 120, 140), "card_select": (190, 130, 255),
+    "round_result": (130, 200, 230), "match_over": (255, 214, 120),
+}
+FISH_SIZE = (300, 230)
+FISH_ANCHOR = (191, 131)  # body centre inside the fish sprite
+
+_cache: dict[Any, pygame.Surface] = {}
+
+
+# ----- small helpers -------------------------------------------------------
+
+def _shade(color: tuple[int, ...], k: float) -> tuple[int, int, int]:
+    return tuple(max(0, min(255, int(v * k))) for v in color[:3])  # type: ignore[return-value]
+
+
+def _mix(a: tuple[int, ...], b: tuple[int, ...], t: float) -> tuple[int, int, int]:
+    return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))  # type: ignore[return-value]
+
+
+def _clamp01(value: float) -> float:
+    return max(0.0, min(1.0, value))
+
+
+def _local_ip() -> str:
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("10.255.255.255", 1))
+        return probe.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        probe.close()
+
+
+JOIN_URL = f"http://{_local_ip()}:{PORT}"
+
+
+def clean_text(value: Any) -> str:
+    """Drop emoji and symbols that desktop fonts usually draw as empty boxes."""
+    return "".join(ch for ch in str(value) if ord(ch) < 0x2190).strip()
 
 
 def draw_text(text: Any, font: pygame.font.Font, color: tuple[int, int, int], x: int, y: int,
-              center: bool = True) -> None:
-    surface = font.render(str(text), True, color)
+              center: bool = True, shadow: bool = False, anchor: str | None = None) -> pygame.Rect:
+    label = clean_text(text)
+    surface = font.render(label, True, color)
     rect = surface.get_rect()
-    rect.center = (x, y) if center else rect.topleft
-    if not center:
-        rect.topleft = (x, y)
+    if anchor == "right":
+        rect.midright = (x, y)
+    elif center:
+        rect.center = (x, y)
+    else:
+        rect.midleft = (x, y)
+    if shadow:
+        screen.blit(font.render(label, True, (0, 8, 20)), rect.move(2, 3))
     screen.blit(surface, rect)
+    return rect
 
 
-def rounded_rect(rect: pygame.Rect, color: tuple[int, int, int], radius: int = 18,
-                 outline: tuple[int, int, int] | None = None, width: int = 2) -> None:
-    pygame.draw.rect(screen, color, rect, border_radius=radius)
+def fit_text(text: Any, font: pygame.font.Font, max_width: int) -> str:
+    label = clean_text(text)
+    if font.size(label)[0] <= max_width:
+        return label
+    while label and font.size(label + "...")[0] > max_width:
+        label = label[:-1]
+    return label.rstrip() + "..."
+
+
+def wrap_text(text: Any, font: pygame.font.Font, max_width: int, max_lines: int | None = None) -> list[str]:
+    lines: list[str] = []
+    line = ""
+    for word in clean_text(text).split():
+        candidate = f"{line} {word}".strip()
+        if not line or font.size(candidate)[0] <= max_width:
+            line = candidate
+        else:
+            lines.append(line)
+            line = word
+    if line:
+        lines.append(line)
+    if max_lines and len(lines) > max_lines:
+        lines = lines[:max_lines]
+        lines[-1] = fit_text(lines[-1] + "...", font, max_width)
+    return lines
+
+
+def rounded_gradient(w: int, h: int, top: tuple[int, ...], bottom: tuple[int, ...], radius: int) -> pygame.Surface:
+    key = ("grad", w, h, top, bottom, radius)
+    surf = _cache.get(key)
+    if surf is None:
+        surf = pygame.Surface((w, h), pygame.SRCALPHA)
+        for y in range(h):
+            pygame.draw.line(surf, _mix(top, bottom, y / max(1, h - 1)), (0, y), (w, y))
+        mask = pygame.Surface((w, h), pygame.SRCALPHA)
+        pygame.draw.rect(mask, (255, 255, 255, 255), (0, 0, w, h), border_radius=radius)
+        surf.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
+        _cache[key] = surf
+    return surf
+
+
+def draw_shadow(rect: pygame.Rect, radius: int = 22, spread: int = 12, alpha: int = 90,
+                offset: tuple[int, int] = (0, 8)) -> None:
+    key = ("shadow", rect.w, rect.h, radius, spread, alpha)
+    surf = _cache.get(key)
+    if surf is None:
+        surf = pygame.Surface((rect.w + spread * 2, rect.h + spread * 2), pygame.SRCALPHA)
+        for i in range(spread):  # outer (faint) -> inner (dark); each layer overwrites the last
+            layer = pygame.Rect(i, i, rect.w + 2 * (spread - i), rect.h + 2 * (spread - i))
+            pygame.draw.rect(surf, (0, 0, 0, int(alpha * ((i + 1) / spread) ** 2)), layer,
+                             border_radius=radius + spread - i)
+        _cache[key] = surf
+    screen.blit(surf, (rect.x - spread + offset[0], rect.y - spread + offset[1]))
+
+
+def get_glow(radius: int, color: tuple[int, int, int], strength: int = 110) -> pygame.Surface:
+    key = ("glow", radius, color, strength)
+    surf = _cache.get(key)
+    if surf is None:
+        surf = pygame.Surface((radius * 2, radius * 2), pygame.SRCALPHA)
+        for r in range(radius, 0, -2):
+            pygame.draw.circle(surf, (*color, int(strength * (1 - r / radius) ** 2)), (radius, radius), r)
+        _cache[key] = surf
+    return surf
+
+
+def _alpha_ellipse(target: pygame.Surface, color: tuple[int, int, int, int], rect: pygame.Rect) -> None:
+    tmp = pygame.Surface(rect.size, pygame.SRCALPHA)
+    pygame.draw.ellipse(tmp, color, tmp.get_rect())
+    target.blit(tmp, rect.topleft)
+
+
+def draw_star(surface: pygame.Surface, cx: float, cy: float, radius: float, color: tuple[int, int, int],
+              rot: float = -math.pi / 2, inner: float = 0.45, points: int = 5,
+              outline: tuple[int, int, int] | None = None) -> None:
+    pts = []
+    for i in range(points * 2):
+        r = radius if i % 2 == 0 else radius * inner
+        a = rot + i * math.pi / points
+        pts.append((cx + math.cos(a) * r, cy + math.sin(a) * r))
+    pygame.draw.polygon(surface, color, pts)
     if outline:
-        pygame.draw.rect(screen, outline, rect, width, border_radius=radius)
+        pygame.draw.polygon(surface, outline, pts, 3)
 
 
-def draw_background() -> None:
-    # Deep-ocean gradient with soft bubbles; the wooden table remains the arena focal point.
+def draw_tag(text: Any, color: tuple[int, int, int], x: int, y: int, text_color: tuple[int, int, int] = DARK_INK,
+             font: pygame.font.Font | None = None, anchor: str = "center") -> pygame.Rect:
+    label = (font or font_tag).render(clean_text(text), True, text_color)
+    rect = pygame.Rect(0, 0, label.get_width() + 24, label.get_height() + 10)
+    if anchor == "left":
+        rect.midleft = (x, y)
+    elif anchor == "right":
+        rect.midright = (x, y)
+    else:
+        rect.center = (x, y)
+    pygame.draw.rect(screen, color, rect, border_radius=rect.h // 2)
+    screen.blit(label, label.get_rect(center=rect.center))
+    return rect
+
+
+def draw_panel(rect: pygame.Rect, accent: tuple[int, int, int] = (214, 177, 100),
+               top: tuple[int, int, int] = (36, 42, 70), bottom: tuple[int, int, int] = (17, 21, 40),
+               radius: int = 26) -> None:
+    draw_shadow(rect, radius, 18, 120, (0, 12))
+    screen.blit(rounded_gradient(rect.w, rect.h, top, bottom, radius), rect.topleft)
+    pygame.draw.rect(screen, accent, rect, 3, border_radius=radius)
+    pygame.draw.line(screen, _mix(accent, (255, 255, 255), .35),
+                     (rect.x + radius, rect.y + 5), (rect.right - radius, rect.y + 5), 1)
+
+
+def draw_timer_bar(rect: pygame.Rect, fraction: float) -> None:
+    fraction = _clamp01(fraction)
+    pygame.draw.rect(screen, (12, 16, 30), rect, border_radius=rect.h // 2)
+    if fraction > 0:
+        color = (88, 224, 160) if fraction > .5 else (255, 200, 90) if fraction > .25 else (255, 96, 102)
+        fill = pygame.Rect(rect.x, rect.y, max(rect.h, int(rect.w * fraction)), rect.h)
+        pygame.draw.rect(screen, color, fill, border_radius=rect.h // 2)
+
+
+def draw_bell(cx: float, cy: float, size: float, color: tuple[int, int, int], swing: float = 0.0) -> None:
+    cx += swing
+    pygame.draw.circle(screen, color, (int(cx), int(cy - size * .12)), int(size * .42))
+    pygame.draw.polygon(screen, color, [(cx - size * .42, cy - size * .12), (cx + size * .42, cy - size * .12),
+                                        (cx + size * .66, cy + size * .34), (cx - size * .66, cy + size * .34)])
+    pygame.draw.rect(screen, _shade(color, .8), (cx - size * .72, cy + size * .3, size * 1.44, size * .13),
+                     border_radius=int(size * .07))
+    pygame.draw.circle(screen, _shade(color, .7), (int(cx), int(cy + size * .5)), int(size * .13))
+    pygame.draw.circle(screen, _shade(color, .8), (int(cx), int(cy - size * .6)), int(size * .08))
+
+
+def draw_crown(x: int, y: int) -> None:
+    pts = [(x - 15, y), (x - 17, y - 17), (x - 8, y - 9), (x, y - 22), (x + 8, y - 9), (x + 17, y - 17), (x + 15, y)]
+    pygame.draw.polygon(screen, (255, 210, 80), pts)
+    pygame.draw.polygon(screen, (160, 108, 20), pts, 2)
+    pygame.draw.circle(screen, (255, 90, 110), (x, y - 6), 3)
+
+
+def draw_check(cx: int, cy: int, color: tuple[int, int, int], size: int = 6) -> None:
+    pygame.draw.lines(screen, color, False, [(cx - size, cy), (cx - size // 3, cy + size * 2 // 3),
+                                              (cx + size, cy - size * 2 // 3)], 3)
+
+
+# ----- background ----------------------------------------------------------
+
+_rng = random.Random(7)
+BUBBLES = [(_rng.randint(10, WIDTH - 10), _rng.uniform(18, 48), _rng.randint(3, 9), _rng.uniform(0, 6.28))
+           for _ in range(26)]
+BG_FISH = [(150, 38, 1, 0.0, 0.9), (560, 27, -1, 400.0, 0.7), (700, 33, 1, 800.0, 1.1)]
+SEAWEED = [(40, 1.0), (82, .75), (14, .6), (1196, .9), (1238, 1.1), (1266, .7), (350, .6), (935, .7)]
+
+
+def get_background() -> pygame.Surface:
+    surf = _cache.get("bg")
+    if surf is not None:
+        return surf
+    surf = pygame.Surface((WIDTH, HEIGHT))
     for y in range(HEIGHT):
-        ratio = y / max(1, HEIGHT)
-        color = (int(12 + ratio * 12), int(38 + ratio * 24), int(65 + ratio * 28))
-        pygame.draw.line(screen, color, (0, y), (WIDTH, y))
-    tick = pygame.time.get_ticks() // 35
-    for i in range(22):
-        x = (i * 173 + 37) % WIDTH
-        y = (i * 97 + tick * (1 + i % 2)) % HEIGHT
-        radius = 2 + (i % 4)
-        pygame.draw.circle(screen, (71, 133, 164), (x, y), radius, 1)
-    pygame.draw.ellipse(screen, (24, 77, 103), (-180, 670, 520, 210), 2)
-    pygame.draw.ellipse(screen, (24, 77, 103), (830, 700, 620, 190), 2)
+        pygame.draw.line(surf, _mix((14, 58, 96), (5, 20, 42), y / HEIGHT), (0, y), (WIDTH, y))
+    surf.blit(get_glow(560, (70, 160, 200), 120), (WIDTH // 2 - 560, -500))
+    rays = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+    for x0, width, drift in ((150, 70, 160), (420, 110, 120), (700, 80, 190), (930, 120, 140), (1110, 60, 100)):
+        pygame.draw.polygon(rays, (170, 225, 255, 14),
+                            [(x0, 0), (x0 + width, 0), (x0 + width + drift, HEIGHT * .92), (x0 + drift * .5, HEIGHT * .92)])
+    surf.blit(rays, (0, 0))
+    pygame.draw.ellipse(surf, (22, 60, 80), (-220, 712, 860, 280))
+    pygame.draw.ellipse(surf, (17, 50, 70), (520, 735, 980, 260))
+    pygame.draw.ellipse(surf, (30, 76, 94), (260, 770, 760, 170))
+    for px, py, pr in ((90, 770, 14), (125, 782, 9), (1150, 772, 16), (1195, 784, 10), (640, 790, 8), (700, 786, 12)):
+        pygame.draw.circle(surf, (44, 94, 112), (px, py), pr)
+    _cache["bg"] = surf
+    return surf
 
 
-def draw_mascot(x: int, y: int, team_id: int) -> None:
-    info = TEAM_INFO[team_id]
-    color = info["color"]
-    pygame.draw.ellipse(screen, (10, 10, 12), (x - 39, y + 29, 78, 18))
-    pygame.draw.polygon(screen, color, [(x - 30, y - 13), (x - 43, y - 56), (x - 2, y - 39)])
-    pygame.draw.polygon(screen, color, [(x + 30, y - 13), (x + 43, y - 56), (x + 2, y - 39)])
-    pygame.draw.circle(screen, color, (x, y), 39)
-    pygame.draw.ellipse(screen, (255, 236, 215), (x - 22, y + 5, 44, 27))
-    pygame.draw.ellipse(screen, (35, 38, 48), (x - 16, y - 7, 7, 13))
-    pygame.draw.ellipse(screen, (35, 38, 48), (x + 9, y - 7, 7, 13))
-    pygame.draw.polygon(screen, (237, 111, 133), [(x, y + 8), (x - 5, y + 3), (x + 5, y + 3)])
-    pygame.draw.arc(screen, (95, 57, 52), (x - 8, y + 8, 16, 13), 0, math.pi, 2)
-    # Bright cheeks, eye highlights and whiskers make each team mascot easier to read.
-    pygame.draw.circle(screen, (255, 164, 165), (x - 25, y + 12), 6)
-    pygame.draw.circle(screen, (255, 164, 165), (x + 25, y + 12), 6)
-    pygame.draw.circle(screen, (255, 255, 255), (x - 14, y - 8), 2)
-    pygame.draw.circle(screen, (255, 255, 255), (x + 11, y - 8), 2)
+def draw_background(t: float) -> None:
+    screen.blit(get_background(), (0, 0))
+    for y, speed, direction, offset, scale in BG_FISH:
+        span = WIDTH + 240
+        if direction > 0:
+            x = (offset + t * speed) % span - 120
+        else:
+            x = WIDTH + 120 - ((offset + t * speed) % span)
+        body = pygame.Rect(0, 0, int(56 * scale), int(22 * scale))
+        body.center = (int(x), y)
+        pygame.draw.ellipse(screen, (20, 78, 108), body)
+        tx = body.left if direction > 0 else body.right
+        pygame.draw.polygon(screen, (20, 78, 108), [(tx, y), (tx - direction * 20 * scale, y - 11 * scale),
+                                                    (tx - direction * 20 * scale, y + 11 * scale)])
+    for i, (bx, sc) in enumerate(SEAWEED):
+        for blade in range(3):
+            base_x = bx + (blade - 1) * 9
+            height = (100 + blade * 28) * sc
+            pts = []
+            for k in range(8):
+                f = k / 7
+                sway = math.sin(t * 1.4 + i + blade * .8 + f * 2.2) * 16 * f * sc
+                pts.append((base_x + sway, HEIGHT + 4 - height * f))
+            pygame.draw.lines(screen, (22, 104, 100) if blade % 2 else (30, 128, 112), False, pts, max(3, int(8 * sc)))
+    for bx, speed, radius, phase in BUBBLES:
+        y = HEIGHT + 20 - ((t * speed + phase * 80) % (HEIGHT + 40))
+        x = bx + math.sin(t * .9 + phase) * 10
+        pygame.draw.circle(screen, (86, 156, 186), (int(x), int(y)), radius, 1)
+        pygame.draw.circle(screen, (150, 210, 230), (int(x - radius * .3), int(y - radius * .3)), max(1, radius // 4))
+
+
+# ----- table & pond --------------------------------------------------------
+
+def build_table() -> pygame.Surface:
+    w, h = 700, 430
+    cx, cy = w // 2, h // 2 - 10
+    surf = pygame.Surface((w, h), pygame.SRCALPHA)
+    for i in range(14):
+        grow = 14 - i
+        pygame.draw.ellipse(surf, (0, 0, 0, int(70 * ((i + 1) / 14) ** 2)),
+                            (cx - 320 - grow, cy - 188 - grow + 24, 640 + 2 * grow, 376 + 2 * grow))
+    rim = pygame.Rect(0, 0, 640, 376)
+    rim.center = (cx, cy)
+    pygame.draw.ellipse(surf, (70, 36, 20), rim)
+    top = rim.inflate(-24, -24)
+    wood = pygame.Surface(top.size, pygame.SRCALPHA)
+    for y in range(top.h):
+        k = 1 + .05 * math.sin(y * .21) + .035 * math.sin(y * .071 + 1.3) + .02 * math.sin(y * .9)
+        pygame.draw.line(wood, _shade((166, 100, 58), k), (0, y), (top.w, y))
+    for sx in range(top.w // 4, top.w, top.w // 4):
+        pygame.draw.line(wood, (118, 68, 38), (sx, 0), (sx, top.h), 3)
+    mask = pygame.Surface(top.size, pygame.SRCALPHA)
+    pygame.draw.ellipse(mask, (255, 255, 255, 255), mask.get_rect())
+    wood.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
+    surf.blit(wood, top.topleft)
+    pygame.draw.ellipse(surf, (238, 186, 128), top, 4)
+    pygame.draw.ellipse(surf, (44, 22, 12), rim, 4)
+    pygame.draw.arc(surf, (255, 226, 170), top.inflate(-18, -18), 0.5, 2.6, 3)
+
+    pw, ph = POND_SIZE
+    pond = pygame.Rect(0, 0, pw, ph)
+    pond.center = (cx, cy)
+    pygame.draw.ellipse(surf, (236, 204, 150), pond.inflate(30, 30))
+    pygame.draw.ellipse(surf, (96, 56, 32), pond.inflate(16, 16))
+    water = pygame.Surface((pw, ph), pygame.SRCALPHA)
+    for y in range(ph):
+        pygame.draw.line(water, _mix((64, 176, 214), (22, 86, 142), y / ph), (0, y), (pw, y))
+    water_mask = pygame.Surface((pw, ph), pygame.SRCALPHA)
+    pygame.draw.ellipse(water_mask, (255, 255, 255, 255), water_mask.get_rect())
+    water.blit(water_mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
+    surf.blit(water, pond.topleft)
+    pygame.draw.ellipse(surf, (150, 220, 245), pond, 3)
+    return surf
+
+
+def draw_table(t: float) -> None:
+    table = _cache.get("table")
+    if table is None:
+        table = _cache["table"] = build_table()
+    screen.blit(table, (TABLE_CENTER[0] - table.get_width() // 2, TABLE_CENTER[1] - table.get_height() // 2 + 10))
+    cx, cy = TABLE_CENTER
+    pw, ph = POND_SIZE
+    for i in range(3):
+        f = (t * .5 + i / 3) % 1
+        rw, rh = int(pw * (.35 + .65 * f)), int(ph * (.35 + .65 * f))
+        pygame.draw.ellipse(screen, _mix((130, 210, 240), (30, 110, 160), f), (cx - rw // 2, cy - rh // 2, rw, rh), 2)
+
+
+# ----- mascots & fish ------------------------------------------------------
+
+def _paint_mascot(surf: pygame.Surface, x: int, y: int, team_id: int) -> None:
+    color = TEAM_INFO[team_id]["color"]
+    pygame.draw.polygon(surf, color, [(x - 30, y - 13), (x - 43, y - 56), (x - 2, y - 39)])
+    pygame.draw.polygon(surf, color, [(x + 30, y - 13), (x + 43, y - 56), (x + 2, y - 39)])
+    pygame.draw.polygon(surf, (255, 190, 190), [(x - 28, y - 20), (x - 36, y - 46), (x - 10, y - 36)])
+    pygame.draw.polygon(surf, (255, 190, 190), [(x + 28, y - 20), (x + 36, y - 46), (x + 10, y - 36)])
+    pygame.draw.circle(surf, color, (x, y), 39)
+    pygame.draw.ellipse(surf, (255, 236, 215), (x - 22, y + 5, 44, 27))
+    pygame.draw.ellipse(surf, (35, 38, 48), (x - 16, y - 7, 7, 13))
+    pygame.draw.ellipse(surf, (35, 38, 48), (x + 9, y - 7, 7, 13))
+    pygame.draw.polygon(surf, (237, 111, 133), [(x, y + 8), (x - 5, y + 3), (x + 5, y + 3)])
+    pygame.draw.arc(surf, (95, 57, 52), (x - 8, y + 8, 16, 13), math.pi, 2 * math.pi, 2)
+    pygame.draw.circle(surf, (255, 164, 165), (x - 25, y + 12), 6)
+    pygame.draw.circle(surf, (255, 164, 165), (x + 25, y + 12), 6)
+    pygame.draw.circle(surf, (255, 255, 255), (x - 14, y - 8), 2)
+    pygame.draw.circle(surf, (255, 255, 255), (x + 11, y - 8), 2)
     for side in (-1, 1):
-        pygame.draw.line(screen, (255, 236, 215), (x + side * 27, y + 12), (x + side * 46, y + 7), 2)
-        pygame.draw.line(screen, (255, 236, 215), (x + side * 27, y + 17), (x + side * 47, y + 19), 2)
-    # Team-specific accessory.
+        pygame.draw.line(surf, (255, 236, 215), (x + side * 27, y + 12), (x + side * 46, y + 7), 2)
+        pygame.draw.line(surf, (255, 236, 215), (x + side * 27, y + 17), (x + side * 47, y + 19), 2)
     if team_id == 1:
-        pygame.draw.circle(screen, (255, 80, 100), (x - 26, y - 29), 7)
-        pygame.draw.circle(screen, (255, 80, 100), (x - 14, y - 29), 7)
-        pygame.draw.circle(screen, (255, 225, 90), (x - 20, y - 29), 4)
+        pygame.draw.circle(surf, (255, 80, 100), (x - 26, y - 29), 7)
+        pygame.draw.circle(surf, (255, 80, 100), (x - 14, y - 29), 7)
+        pygame.draw.circle(surf, (255, 225, 90), (x - 20, y - 29), 4)
     elif team_id == 2:
-        pygame.draw.arc(screen, (35, 92, 180), (x - 27, y - 57, 54, 34), 0, math.pi, 7)
+        pygame.draw.arc(surf, (35, 92, 180), (x - 27, y - 57, 54, 34), 0, math.pi, 7)
     elif team_id == 3:
         for dx, dy in ((0, -35), (-9, -28), (9, -28), (0, -20)):
-            pygame.draw.circle(screen, (255, 212, 94), (x + 27 + dx, y + dy), 5)
+            pygame.draw.circle(surf, (255, 212, 94), (x + 27 + dx, y + dy), 5)
     else:
-        pygame.draw.polygon(screen, (255, 220, 80), [(x - 21, y - 34), (x - 27, y - 55),
-                            (x - 8, y - 44), (x, y - 61), (x + 8, y - 44),
-                            (x + 27, y - 55), (x + 21, y - 34)])
+        pygame.draw.polygon(surf, (255, 220, 80), [(x - 21, y - 34), (x - 27, y - 55), (x - 8, y - 44), (x, y - 61),
+                                                   (x + 8, y - 44), (x + 27, y - 55), (x + 21, y - 34)])
 
 
-def draw_team_card(team_id: int, cx: int, cy: int, state: dict[str, Any]) -> None:
+MASCOT_ANCHOR = (42, 49)  # head centre inside the scaled mascot sprite
+
+
+def get_mascot(team_id: int) -> pygame.Surface:
+    key = ("mascot", team_id)
+    sprite = _cache.get(key)
+    if sprite is None:
+        canvas = pygame.Surface((220, 220), pygame.SRCALPHA)
+        _paint_mascot(canvas, 110, 120, team_id)
+        crop = canvas.subsurface(pygame.Rect(50, 50, 120, 120)).copy()
+        sprite = pygame.transform.smoothscale(crop, (84, 84))
+        _cache[key] = sprite
+    return sprite
+
+
+def build_fish_sprite(fish_type: str, wag: float) -> pygame.Surface:
+    base = FISH_RULES[fish_type]["color"]
+    dark, light, line = _shade(base, .66), _mix(base, (255, 255, 255), .55), _shade(base, .42)
+    bx, by = 410, 265
+    canvas = pygame.Surface((760, 480), pygame.SRCALPHA)
+    # Fins sit behind the body.
+    pygame.draw.polygon(canvas, dark, [(bx - 70, by - 72), (bx - 8, by - 150), (bx + 88, by - 74)])
+    pygame.draw.polygon(canvas, dark, [(bx - 34, by + 72), (bx + 14, by + 142), (bx + 74, by + 68)])
+    # Tail swings around its base for a swimming wiggle.
+    pivot = (bx - 135, by)
+    raw = [(bx - 120, by - 16), (bx - 255, by - 96), (bx - 222, by), (bx - 255, by + 96), (bx - 120, by + 16)]
+    cos_a, sin_a = math.cos(wag), math.sin(wag)
+    tail = [(pivot[0] + (px - pivot[0]) * cos_a - (py - pivot[1]) * sin_a,
+             pivot[1] + (px - pivot[0]) * sin_a + (py - pivot[1]) * cos_a) for px, py in raw]
+    pygame.draw.polygon(canvas, dark, tail)
+    pygame.draw.polygon(canvas, line, tail, 5)
+    # Body: shaded layers, scales and markings are painted, then clipped to the body ellipse.
+    body = pygame.Surface((760, 480), pygame.SRCALPHA)
+    body_rect = pygame.Rect(bx - 155, by - 92, 310, 184)
+    pygame.draw.ellipse(body, dark, body_rect)
+    pygame.draw.ellipse(body, base, (bx - 155, by - 92, 310, 150))
+    pygame.draw.ellipse(body, light, (bx - 135, by + 6, 280, 96))
+    scale_color = _shade(base, .86)
+    for row in range(3):
+        for col in range(5):
+            pygame.draw.arc(body, scale_color, (bx - 120 + col * 50 + (row % 2) * 25, by - 52 + row * 36, 46, 42),
+                            1.9, 4.4, 4)
+    if fish_type == "bomb":
+        for sx in (bx - 70, bx - 14, bx + 42):
+            pygame.draw.polygon(body, _shade(base, .55), [(sx, by - 96), (sx + 26, by - 96), (sx + 14, by + 96), (sx - 12, by + 96)])
+    elif fish_type == "lucky":
+        draw_star(body, bx - 26, by + 4, 54, (255, 226, 120), outline=(190, 130, 30))
+    _alpha_ellipse(body, (255, 255, 255, 85), pygame.Rect(bx - 105, by - 78, 200, 34))
+    mask = pygame.Surface((760, 480), pygame.SRCALPHA)
+    pygame.draw.ellipse(mask, (255, 255, 255, 255), body_rect)
+    body.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
+    canvas.blit(body, (0, 0))
+    pygame.draw.ellipse(canvas, line, body_rect, 6)
+    # Face.
+    pygame.draw.arc(canvas, line, (bx + 2, by - 72, 96, 144), 1.85, 4.4, 6)
+    eye = (bx + 86, by - 24)
+    pygame.draw.circle(canvas, (255, 255, 255), eye, 23)
+    pygame.draw.circle(canvas, line, eye, 23, 4)
+    pygame.draw.circle(canvas, (25, 30, 42), (eye[0] + 5, eye[1] + 1), 13)
+    pygame.draw.circle(canvas, (255, 255, 255), (eye[0] + 10, eye[1] - 5), 5)
+    pygame.draw.arc(canvas, line, (bx + 104, by - 4, 46, 34), 3.5, 5.9, 5)
+    _alpha_ellipse(canvas, (255, 120, 150, 140), pygame.Rect(bx + 70, by + 10, 40, 24))
+    # Floating badge above the fish.
+    badge = (bx + 96, by - 148)
+    if fish_type == "bomb":
+        pygame.draw.circle(canvas, (30, 32, 44), badge, 38)
+        pygame.draw.circle(canvas, (86, 90, 112), (badge[0] - 12, badge[1] - 12), 9)
+        pygame.draw.rect(canvas, (60, 62, 76), (badge[0] - 10, badge[1] - 48, 20, 14), border_radius=4)
+        pygame.draw.lines(canvas, (210, 170, 100), False,
+                          [(badge[0], badge[1] - 48), (badge[0] + 10, badge[1] - 64), (badge[0] + 26, badge[1] - 62)], 5)
+        draw_star(canvas, badge[0] + 30, badge[1] - 64, 17, (255, 214, 90), points=4, inner=.35)
+    elif fish_type == "lucky":
+        draw_star(canvas, badge[0], badge[1], 48, (255, 255, 255))
+        draw_star(canvas, badge[0], badge[1], 42, (255, 214, 90), outline=(190, 130, 30))
+        draw_star(canvas, bx + 165, by - 108, 14, (255, 255, 255), points=4, inner=.3)
+        draw_star(canvas, bx + 36, by - 176, 12, (255, 255, 255), points=4, inner=.3)
+    crop = canvas.subsurface(pygame.Rect(110, 60, 470, 360)).copy()
+    return pygame.transform.smoothscale(crop, FISH_SIZE)
+
+
+def get_fish_sprite(fish_type: str, wag_index: int) -> pygame.Surface:
+    wag_index %= 20
+    key = ("fish", fish_type, wag_index)
+    sprite = _cache.get(key)
+    if sprite is None:
+        sprite = _cache[key] = build_fish_sprite(fish_type, math.sin(wag_index / 20 * 2 * math.pi) * .30)
+    return sprite
+
+
+def get_small_fish(fish_type: str, size: tuple[int, int], flip: bool = False) -> pygame.Surface:
+    key = ("smallfish", fish_type, size, flip)
+    sprite = _cache.get(key)
+    if sprite is None:
+        sprite = pygame.transform.smoothscale(get_fish_sprite(fish_type, 5), size)
+        if flip:
+            sprite = pygame.transform.flip(sprite, True, False)
+        _cache[key] = sprite
+    return sprite
+
+
+# ----- timers --------------------------------------------------------------
+
+_card_total = {"v": 0.0}
+
+
+def phase_timer() -> tuple[float, float]:
+    """Precise (seconds left, total seconds) for the active timed phase."""
+    with state_lock:
+        now = time.monotonic()
+        phase = game["phase"]
+        if phase == "countdown":
+            return max(0.0, game["phase_until"] - now), 3.0
+        if phase == "playing" and game["fish"] is not None:
+            return max(0.0, game["fish_expires_at"] - now), FISH_VISIBLE_SECONDS
+        if phase == "question":
+            return max(0.0, game["question_deadline"] - now), ANSWER_TIME_LIMIT
+        if phase == "steal":
+            return max(0.0, game["steal_deadline"] - now), STEAL_WINDOW_SECONDS
+        if phase == "card_select":
+            left = max(0.0, game["card_deadline"] - now)
+            _card_total["v"] = max(_card_total["v"], left)
+            return left, _card_total["v"]
+    _card_total["v"] = 0.0
+    return 0.0, 1.0
+
+
+# ----- team seats ----------------------------------------------------------
+
+def draw_team_card(team_id: int, state: dict[str, Any], t: float) -> None:
     info = TEAM_INFO[team_id]
-    team_state = state["teams"][team_id]
-    card = pygame.Rect(cx - 115, cy - 42, 230, 116)
-    is_buzzing = team_state["buzzing"]
-    shadow = card.move(0, 7)
-    pygame.draw.rect(screen, (7, 19, 31), shadow, border_radius=22)
-    rounded_rect(card, info["dark"], 22, (255, 230, 151) if is_buzzing else info["color"], 5 if is_buzzing else 2)
-    draw_mascot(cx, cy - 88, team_id)
-    draw_text(info["name"], font_medium, (255, 255, 255), cx, cy - 16)
-    online_text = "ONLINE" if team_state["online"] else ("ĐANG KẾT NỐI LẠI" if team_state["occupied"] else "OFFLINE")
-    online_color = (114, 255, 167) if team_state["online"] else (255, 177, 177)
-    draw_text(online_text, font_small, online_color, cx, cy + 10)
-    name = team_state["name"]
-    draw_text(name[:18], font_tiny, (220, 231, 242), cx, cy + 31)
-    draw_text(f"ĐIỂM  {state['scores'][team_id]}", font_medium, (255, 224, 148), cx, cy + 55)
-    if team_state["ready"]:
-        pygame.draw.circle(screen, (81, 235, 153), (card.right - 17, card.top + 17), 7)
-    if is_buzzing:
-        draw_text("ƯU TIÊN!", font_tiny, (255, 238, 145), cx, cy - 60)
-
-
-def draw_table() -> None:
-    pygame.draw.ellipse(screen, (8, 9, 13), (371, 255, 538, 380))
-    pygame.draw.ellipse(screen, (93, 49, 29), (358, 235, 538, 380))
-    pygame.draw.ellipse(screen, (155, 91, 53), (380, 251, 494, 346))
-    pygame.draw.ellipse(screen, (211, 158, 103), (402, 269, 450, 310), 4)
-    pygame.draw.ellipse(screen, (244, 198, 142), (428, 294, 398, 260), 2)
-
-
-def draw_fish(fish: dict[str, Any] | None) -> None:
-    if fish is None:
-        draw_text("FISH ZONE", font_big, (89, 47, 25), WIDTH // 2, HEIGHT // 2)
-        return
-    fish_type = fish["type"]
-    rules = FISH_RULES[fish_type]
-    x, y = WIDTH // 2, HEIGHT // 2
-    wobble = math.sin(pygame.time.get_ticks() / 130) * 7
-    y = int(y + wobble)
-    color = rules["color"]
-    for radius in (65, 53):
-        pygame.draw.circle(screen, color, (x, y), radius, 3)
-    pygame.draw.ellipse(screen, (92, 54, 31), (x - 39, y + 25, 80, 16))
-    pygame.draw.polygon(screen, color, [(x - 33, y), (x - 66, y - 25), (x - 66, y + 25)])
-    pygame.draw.ellipse(screen, color, (x - 42, y - 27, 86, 54))
-    pygame.draw.ellipse(screen, (255, 255, 255), (x - 26, y - 19, 35, 10))
-    # Extra fins, gills and scale marks give the fish a clearer, friendlier silhouette.
-    pygame.draw.polygon(screen, tuple(max(0, c - 12) for c in color), [(x - 5, y - 24), (x + 7, y - 47), (x + 24, y - 23)])
-    pygame.draw.polygon(screen, tuple(max(0, c - 18) for c in color), [(x - 7, y + 22), (x + 10, y + 43), (x + 23, y + 20)])
-    pygame.draw.circle(screen, (27, 35, 45), (x + 24, y - 7), 6)
-    pygame.draw.circle(screen, (255, 255, 255), (x + 26, y - 9), 2)
-    pygame.draw.arc(screen, (255, 255, 255), (x + 28, y + 1, 11, 8), 0.2, 2.4, 2)
-    pygame.draw.arc(screen, tuple(max(0, c - 25) for c in color), (x - 12, y - 17, 25, 35), -1.1, 1.1, 2)
-    pygame.draw.arc(screen, tuple(max(0, c - 25) for c in color), (x + 3, y - 16, 25, 34), -1.1, 1.1, 2)
-    if fish_type == "lucky":
-        pygame.draw.circle(screen, (255, 245, 255), (x, y - 65), 22, 3)
-        draw_text("★", font_title, (255, 255, 255), x, y - 65)
-    elif fish_type == "bomb":
-        pygame.draw.circle(screen, (255, 255, 255), (x, y - 65), 19)
-        draw_text("!", font_big, (205, 30, 37), x, y - 65)
-    draw_text(rules["label"], font_small, (255, 255, 255), x, y + 78)
-
-
-
-def draw_center_prompt(state: dict[str, Any]) -> None:
+    ts = state["teams"][team_id]
     phase = state["phase"]
-    if phase not in ("question", "steal", "card_select"):
-        return
-    panel = pygame.Rect(365, 285, 550, 235)
-    rounded_rect(panel, (27, 25, 39), 20, (214, 177, 100), 3)
-    if phase == "question" and state.get("question"):
-        q = state["question"]["question"]
-        draw_text(f"ĐỘI {state['answer_team']} ĐANG TRẢ LỜI  •  CÒN {state['remaining_seconds']}s", font_small,
-                  (255, 218, 127), WIDTH // 2, 310)
-        words = q.split()
-        lines, line = [], ""
-        for word in words:
-            candidate = (line + " " + word).strip()
-            if len(candidate) > 57:
-                lines.append(line); line = word
-            else:
-                line = candidate
-        if line: lines.append(line)
-        for i, text in enumerate(lines[:3]):
-            draw_text(text, font_medium, (255, 255, 255), WIDTH // 2, 350 + i * 27)
-        for i, (key, value) in enumerate(state["question"]["options"].items()):
-            draw_text(f"{key}. {value}"[:58], font_small, (203, 223, 245), WIDTH // 2, 440 + i * 19)
-    elif phase == "steal":
-        draw_text("🔔 CỬA SỔ CƯỚP CÁ", font_big, (255, 135, 151), WIDTH // 2, 350)
-        draw_text(f"CÁC ĐỘI CÒN LẠI ẤN CHUÔNG TRONG {state['remaining_seconds']} GIÂY", font_medium,
-                  (255, 236, 196), WIDTH // 2, 400)
-        draw_text("ĐỘI ẤN CHUÔNG ĐẦU TIÊN SẼ ĐƯỢC TRẢ LỜI", font_small, (218, 229, 245), WIDTH // 2, 443)
+    rect = pygame.Rect(0, 0, CARD_W, CARD_H)
+    rect.center = SEATS[team_id]
+    absent = not ts["occupied"]
+    answering = phase == "question" and state["answer_team"] == team_id
+    buzzing = bool(ts["buzzing"])
+    winner = phase == "round_result" and state["winner"] == team_id
+    tried = phase == "steal" and team_id in state["tried_teams"]
+    pulse = (math.sin(t * 6) + 1) / 2
+
+    draw_shadow(rect, 22, 14, 110, (0, 10))
+    if absent:
+        top, bottom, band = (34, 50, 68), (20, 32, 48), (74, 92, 114)
     else:
-        draw_text("🍀 ĐỘI ĐANG CHỌN THẺ MAY MẮN", font_big, (218, 181, 255), WIDTH // 2, 325)
-        for i, card in enumerate(state.get("cards_offered", [])):
-            draw_text(f"{i+1}. {card['label']}", font_medium, (255, 235, 177), WIDTH // 2, 370 + i * 38)
-        draw_text(f"CHỜ ĐỘI {state['card_owner']} CHỌN · {state['remaining_seconds']}s", font_small,
-                  (221, 213, 244), WIDTH // 2, 493)
+        top, bottom, band = _shade(info["dark"], 1.3), _shade(info["dark"], .7), info["color"]
+    screen.blit(rounded_gradient(rect.w, rect.h, top, bottom, 22), rect.topleft)
+    pygame.draw.rect(screen, band, (rect.x, rect.y, rect.w, 32), border_top_left_radius=22, border_top_right_radius=22)
+    draw_text(info["name"], font_small, DARK_INK, rect.centerx, rect.y + 17)
+
+    if answering or buzzing:
+        outline, width = _mix(GOLD, (255, 255, 255), pulse * .6), 5
+    elif winner:
+        outline, width = (110, 255, 170), 5
+    else:
+        outline, width = (band if not absent else (80, 100, 124)), 2
+    pygame.draw.rect(screen, outline, rect, width, border_radius=22)
+
+    mascot = get_mascot(team_id)
+    if absent or tried:
+        mascot = mascot.copy()
+        mascot.set_alpha(90)
+    screen.blit(mascot, (rect.x + 52 - MASCOT_ANCHOR[0], rect.y + 74 - MASCOT_ANCHOR[1]))
+
+    if ts["occupied"]:
+        draw_text(fit_text(ts["name"], font_tiny, 112), font_tiny, (226, 236, 248), rect.x + 100, rect.y + 54, center=False)
+    else:
+        draw_text("Chưa có người chơi", font_tiny, (130, 150, 172), rect.x + 100, rect.y + 54, center=False)
+    if ts["online"] and ts["ready"]:
+        draw_check(rect.x + 106, rect.y + 80, (110, 255, 170), 5)
+        draw_text("SẴN SÀNG", font_tag, (110, 255, 170), rect.x + 118, rect.y + 80, center=False)
+    elif ts["online"]:
+        pygame.draw.circle(screen, (110, 235, 170), (rect.x + 106, rect.y + 80), 5)
+        draw_text("ONLINE", font_tag, (190, 240, 214), rect.x + 118, rect.y + 80, center=False)
+    elif ts["occupied"]:
+        pygame.draw.circle(screen, (255, 176, 110), (rect.x + 106, rect.y + 80), 5)
+        draw_text(f"MẤT KẾT NỐI {ts['grace_seconds']}s", font_tag, (255, 196, 150), rect.x + 118, rect.y + 80, center=False)
+    else:
+        pygame.draw.circle(screen, (110, 128, 150), (rect.x + 106, rect.y + 80), 5)
+        draw_text("CÒN TRỐNG", font_tag, (130, 150, 172), rect.x + 118, rect.y + 80, center=False)
+
+    draw_text("ĐIỂM", font_tag, (255, 232, 170), rect.right - 48, rect.y + 52)
+    draw_text(state["scores"][team_id], font_score, (255, 255, 255), rect.right - 48, rect.y + 80, shadow=True)
+
+    scores = state["scores"]
+    best = max(scores.values())
+    if best > 0 and list(scores.values()).count(best) == 1 and scores[team_id] == best:
+        draw_crown(rect.right - 26, rect.y + 1)
+
+    tag = None
+    if answering:
+        tag = ("CƯỚP CÁ · ĐANG TRẢ LỜI" if buzzing else "ĐANG TRẢ LỜI", GOLD)
+    elif winner:
+        tag = ("THẮNG VÒNG", (110, 255, 170))
+    elif tried:
+        tag = ("ĐÃ THỬ", (150, 164, 184))
+    if tag:
+        draw_tag(tag[0], tag[1], rect.centerx, rect.bottom)
+
+
+# ----- centre of the table -------------------------------------------------
+
+def draw_fish_zone(state: dict[str, Any], timer: tuple[float, float], t: float) -> None:
+    cx, cy = TABLE_CENTER
+    fish = state["fish"]
+    if state["phase"] == "playing" and fish is None:
+        dots = "." * (int(t * 2) % 4)
+        draw_text("CÁ SẮP XUẤT HIỆN" + dots, font_medium, (225, 242, 255), cx, cy, shadow=True)
+        return
+    if fish is None or state["phase"] not in ("playing", "question", "steal", "card_select"):
+        return
+    rules = FISH_RULES[fish["type"]]
+    bob = math.sin(t * 2.3) * 6
+    drift = math.sin(t * 1.1) * 14
+    screen.blit(get_glow(120, rules["color"], 90), (cx + drift - 120, cy + bob - 120))
+    sprite = get_fish_sprite(fish["type"], int(t * 18))
+    screen.blit(sprite, (cx + drift - FISH_ANCHOR[0], cy + bob - FISH_ANCHOR[1]))
+    points = rules["points"]
+    draw_tag(f"{rules['label']}   {'+' if points > 0 else ''}{points}", rules["color"], cx, cy + 138,
+             text_color=(255, 255, 255), font=font_small)
+    if state["phase"] == "playing":
+        left, total = timer
+        draw_timer_bar(pygame.Rect(cx - 120, cy + 162, 240, 10), left / max(total, .01))
+
+
+def draw_countdown(state: dict[str, Any], timer: tuple[float, float], t: float) -> None:
+    cx, cy = TABLE_CENTER
+    left, total = timer
+    screen.blit(get_glow(190, (255, 200, 100), 110), (cx - 190, cy - 190))
+    pygame.draw.circle(screen, (24, 26, 44), (cx, cy), 118)
+    pygame.draw.circle(screen, (70, 60, 50), (cx, cy), 118, 6)
+    frac = _clamp01(left / max(total, .01))
+    if frac > 0:
+        pygame.draw.arc(screen, GOLD, pygame.Rect(cx - 118, cy - 118, 236, 236), math.pi / 2,
+                        math.pi / 2 + 2 * math.pi * frac, 10)
+    draw_text(max(1, state["remaining_seconds"]), font_huge, (255, 255, 255), cx, cy - 4, shadow=True)
+    draw_text("SẴN SÀNG!", font_big, GOLD, cx, cy + 152, shadow=True)
+
+
+def draw_waiting_panel(state: dict[str, Any], t: float) -> None:
+    rect = pygame.Rect(0, 0, 580, 276)
+    rect.center = TABLE_CENTER
+    draw_panel(rect, (110, 170, 230))
+    draw_text("SẢNH CHỜ", font_big, GOLD, rect.centerx, rect.y + 42, shadow=True)
+    draw_text("Người chơi mở trình duyệt và truy cập địa chỉ:", font_body, MUTED, rect.centerx, rect.y + 90)
+    url_w = font_medium.size(JOIN_URL)[0] + 56
+    url_rect = pygame.Rect(0, 0, url_w, 48)
+    url_rect.center = (rect.centerx, rect.y + 138)
+    pygame.draw.rect(screen, (10, 16, 32), url_rect, border_radius=24)
+    pygame.draw.rect(screen, (110, 170, 230), url_rect, 2, border_radius=24)
+    draw_text(JOIN_URL, font_medium, GOLD, url_rect.centerx, url_rect.centery)
+    online = [item for item in state["teams"].values() if item["online"]]
+    ready = sum(1 for item in online if item["ready"])
+    draw_text(f"{ready}/{len(online)} đội online đã sẵn sàng  •  cần ít nhất 2 đội", font_small, MUTED,
+              rect.centerx, rect.y + 188)
+    can_start = len(online) >= 2 and ready == len(online)
+    color = _mix((90, 110, 140), (110, 255, 170), (math.sin(t * 4) + 1) / 2) if can_start else (110, 128, 150)
+    draw_tag("NHẤN ENTER ĐỂ BẮT ĐẦU", color, rect.centerx, rect.y + 234, font=font_small)
+
+
+def draw_question_panel(state: dict[str, Any], timer: tuple[float, float]) -> None:
+    question = state["question"]
+    team_id = state["answer_team"] or 1
+    info = TEAM_INFO[team_id]
+    left, total = timer
+    pw = 600
+    q_lines = wrap_text(question["question"], font_medium, pw - 56, max_lines=3)
+    col_w = (pw - 56 - 14) // 2
+    cells = [(key, wrap_text(val, font_body, col_w - 62, max_lines=2)) for key, val in question["options"].items()]
+    rows = (len(cells) + 1) // 2
+    row_h = [max(52, 24 * max(len(cells[i][1]) for i in (2 * r, 2 * r + 1) if i < len(cells)) + 22) for r in range(rows)]
+    q_h = len(q_lines) * 30
+    ph = 46 + 16 + q_h + 16 + sum(row_h) + 10 * (rows - 1) + 20 + 10 + 18
+    rect = pygame.Rect(0, 0, pw, ph)
+    rect.center = TABLE_CENTER
+    draw_panel(rect, info["color"])
+    pygame.draw.rect(screen, info["color"], (rect.x, rect.y, pw, 46), border_top_left_radius=26, border_top_right_radius=26)
+    draw_text(f"{info['name']} ĐANG TRẢ LỜI", font_medium, DARK_INK, rect.x + 26, rect.y + 23, center=False)
+    pygame.draw.circle(screen, (22, 28, 48), (rect.right - 40, rect.y + 23), 20)
+    draw_text(state["remaining_seconds"], font_medium, (255, 255, 255), rect.right - 40, rect.y + 23)
+    for i, line in enumerate(q_lines):
+        draw_text(line, font_medium, (255, 255, 255), rect.x + 28, rect.y + 46 + 16 + 15 + i * 30, center=False)
+    y0 = rect.y + 46 + 16 + q_h + 16
+    for i, (key, lines) in enumerate(cells):
+        r, c = divmod(i, 2)
+        cell = pygame.Rect(rect.x + 28 + c * (col_w + 14), y0 + sum(row_h[:r]) + r * 10, col_w, row_h[r])
+        pygame.draw.rect(screen, (36, 56, 92), cell, border_radius=14)
+        pygame.draw.rect(screen, (110, 160, 215), cell, 2, border_radius=14)
+        pygame.draw.circle(screen, info["color"], (cell.x + 28, cell.centery), 16)
+        draw_text(key, font_small, DARK_INK, cell.x + 28, cell.centery)
+        for j, line in enumerate(lines):
+            ly = cell.centery + (j - (len(lines) - 1) / 2) * 24
+            draw_text(line, font_body, (226, 238, 252), cell.x + 54, int(ly), center=False)
+    draw_timer_bar(pygame.Rect(rect.x + 28, rect.bottom - 28, pw - 56, 10), left / max(total, .01))
+
+
+def draw_steal_panel(state: dict[str, Any], timer: tuple[float, float], t: float) -> None:
+    left, total = timer
+    rect = pygame.Rect(0, 0, 580, 272)
+    rect.center = TABLE_CENTER
+    draw_panel(rect, (255, 120, 140))
+    draw_bell(rect.centerx, rect.y + 62, 54, (255, 205, 100), swing=math.sin(t * 14) * 7)
+    draw_text("CƠ HỘI CƯỚP CÁ!", font_big, (255, 150, 166), rect.centerx, rect.y + 126, shadow=True)
+    draw_text("Các đội còn lại ấn CHUÔNG — đội nhanh nhất được trả lời", font_body, (255, 236, 200),
+              rect.centerx, rect.y + 166)
+    tried = state["tried_teams"]
+    if tried:
+        draw_text("Đã thử: " + ", ".join(f"Đội {n}" for n in tried), font_small, MUTED, rect.centerx, rect.y + 196)
+    pygame.draw.circle(screen, (22, 28, 48), (rect.right - 44, rect.y + 44), 26)
+    draw_text(state["remaining_seconds"], font_medium, (255, 255, 255), rect.right - 44, rect.y + 44)
+    draw_timer_bar(pygame.Rect(rect.x + 28, rect.bottom - 34, rect.w - 56, 12), left / max(total, .01))
+
+
+def draw_card_panel(state: dict[str, Any], timer: tuple[float, float], t: float) -> None:
+    left, total = timer
+    owner = state["card_owner"] or 1
+    rect = pygame.Rect(0, 0, 600, 308)
+    rect.center = TABLE_CENTER
+    draw_panel(rect, (190, 130, 255))
+    draw_text(f"{TEAM_INFO[owner]['name']} CHỌN THẺ MAY MẮN", font_medium, (226, 200, 255), rect.centerx, rect.y + 34, shadow=True)
+    pygame.draw.circle(screen, (22, 28, 48), (rect.right - 38, rect.y + 34), 20)
+    draw_text(state["remaining_seconds"], font_medium, (255, 255, 255), rect.right - 38, rect.y + 34)
+    cards = state["cards_offered"][:3]
+    tile_w, gap = 176, 16
+    x0 = rect.centerx - (len(cards) * tile_w + (len(cards) - 1) * gap) // 2
+    for i, card in enumerate(cards):
+        tile = pygame.Rect(x0 + i * (tile_w + gap), rect.y + 66, tile_w, 168)
+        lift = int(math.sin(t * 3 + i * 1.7) * 3)
+        tile.y += lift
+        screen.blit(rounded_gradient(tile.w, tile.h, (116, 88, 176), (50, 38, 90), 18), tile.topleft)
+        pygame.draw.rect(screen, (206, 176, 255), tile, 2, border_radius=18)
+        pygame.draw.circle(screen, GOLD, (tile.centerx, tile.y + 28), 17)
+        draw_text(i + 1, font_small, DARK_INK, tile.centerx, tile.y + 28)
+        for j, line in enumerate(wrap_text(card["label"], font_small, tile_w - 24, max_lines=2)):
+            draw_text(line, font_small, (255, 236, 180), tile.centerx, tile.y + 66 + j * 22)
+        for j, line in enumerate(wrap_text(card["description"], font_tiny, tile_w - 26, max_lines=4)):
+            draw_text(line, font_tiny, (228, 218, 250), tile.centerx, tile.y + 112 + j * 17)
+    draw_timer_bar(pygame.Rect(rect.x + 28, rect.bottom - 30, rect.w - 56, 10), left / max(total, .01))
+
+
+def draw_result_panel(state: dict[str, Any]) -> None:
+    rect = pygame.Rect(0, 0, 600, 200)
+    rect.center = TABLE_CENTER
+    winner = state["winner"]
+    accent = TEAM_INFO[winner]["color"] if winner else (130, 160, 200)
+    draw_panel(rect, accent)
+    draw_tag(f"KẾT QUẢ VÒNG {state['round']}", accent, rect.centerx, rect.y + 22)
+    text_x = rect.x + 36
+    if state["last_fish_type"]:
+        sprite = get_small_fish(state["last_fish_type"], (150, 115))
+        screen.blit(sprite, (rect.x + 24, rect.centery - 52))
+        text_x = rect.x + 196
+    lines = wrap_text(state["message"], font_medium, rect.right - 30 - text_x, max_lines=5)
+    for i, line in enumerate(lines):
+        y = rect.centery + 14 + (i - (len(lines) - 1) / 2) * 30
+        draw_text(line, font_medium, (255, 242, 214), text_x, int(y), center=False)
+
+
+def draw_match_over_panel(state: dict[str, Any], t: float) -> None:
+    rect = pygame.Rect(0, 0, 620, 368)
+    rect.center = TABLE_CENTER
+    draw_panel(rect, GOLD)
+    draw_text("KẾT THÚC TRẬN ĐẤU", font_big, GOLD, rect.centerx, rect.y + 36, shadow=True)
+    headline = wrap_text(state["message"], font_small, rect.w - 60, max_lines=2)
+    for i, line in enumerate(headline):
+        draw_text(line, font_small, (255, 242, 214), rect.centerx, rect.y + 76 + i * 22)
+    ranking = sorted(state["scores"].items(), key=lambda pair: (-pair[1], pair[0]))
+    best = max(1, ranking[0][1])
+    medal_colors = [(255, 208, 80), (200, 210, 224), (205, 135, 80), (120, 140, 164)]
+    rank = 0
+    previous = None
+    for i, (team_id, score) in enumerate(ranking):
+        if score != previous:
+            rank = i
+            previous = score
+        row_y = rect.y + 130 + i * 52
+        info = TEAM_INFO[team_id]
+        pygame.draw.circle(screen, medal_colors[min(rank, 3)], (rect.x + 44, row_y + 20), 18)
+        draw_text(rank + 1, font_small, DARK_INK, rect.x + 44, row_y + 20)
+        draw_text(info["name"], font_small, (255, 255, 255), rect.x + 76, row_y + 20, center=False)
+        bar = pygame.Rect(rect.x + 262, row_y + 8, 270, 24)
+        pygame.draw.rect(screen, (14, 18, 34), bar, border_radius=12)
+        fill = pygame.Rect(bar.x, bar.y, max(24, int(bar.w * score / best)), bar.h)
+        pygame.draw.rect(screen, info["color"], fill, border_radius=12)
+        draw_text(score, font_medium, (255, 255, 255), rect.right - 40, row_y + 20, shadow=True)
+    draw_text("ENTER: chơi lại   •   R: về sảnh chờ", font_tiny, MUTED, rect.centerx, rect.bottom - 18)
+
+
+# ----- header / footer -----------------------------------------------------
+
+PHASE_NAMES = {
+    "waiting": "PHÒNG CHỜ", "countdown": "CHUẨN BỊ", "playing": "ĐANG CHƠI", "question": "TRẢ LỜI CÂU HỎI",
+    "steal": "CƯỚP CÁ", "card_select": "THẺ MAY MẮN", "round_result": "KẾT QUẢ VÒNG", "match_over": "KẾT THÚC",
+}
 
 
 def phase_label(state: dict[str, Any]) -> str:
-    return {
-        "waiting": "PHÒNG CHỜ",
-        "countdown": "CHUẨN BỊ",
-        "playing": "ĐANG CHƠI",
-        "question": "TRẢ LỜI CÂU HỎI",
-        "steal": "CƯỚP CÁ",
-        "card_select": "THẺ MAY MẮN",
-        "round_result": "KẾT QUẢ VÒNG",
-        "match_over": "KẾT THÚC",
-    }.get(state["phase"], "CAT FISH")
+    return PHASE_NAMES.get(state["phase"], "CAT FISH")
+
+
+def draw_header(state: dict[str, Any]) -> None:
+    screen.blit(rounded_gradient(WIDTH, HEADER_H, (16, 44, 74), (7, 20, 36), 0), (0, 0))
+    pygame.draw.line(screen, (60, 120, 150), (0, HEADER_H - 4), (WIDTH, HEADER_H - 4), 1)
+    pygame.draw.line(screen, (106, 187, 213), (0, HEADER_H - 1), (WIDTH, HEADER_H - 1), 2)
+    title = draw_text("CAT FISH GAME", font_title, (255, 222, 147), WIDTH // 2, 32, shadow=True)
+    draw_text("4 ĐỘI  •  1 BÀN CHƠI  •  AI NHANH HƠN?", font_tiny, (186, 214, 232), WIDTH // 2, 65)
+    left_fish = get_small_fish("normal", (62, 48))
+    screen.blit(left_fish, (title.left - 82, 10))
+    screen.blit(get_small_fish("lucky", (62, 48), flip=True), (title.right + 20, 10))
+
+    draw_tag(phase_label(state), PHASE_COLORS.get(state["phase"], GOLD), 24, 28, font=font_small, anchor="left")
+    draw_text(f"ONLINE {state['online_count']}/4", font_tag, (184, 232, 206), 28, 62, center=False)
+
+    draw_text(f"VÒNG {state['round']}/{MAX_ROUNDS}", font_small, (255, 226, 166), WIDTH - 24, 28, anchor="right")
+    for i in range(MAX_ROUNDS):
+        x = WIDTH - 24 - (MAX_ROUNDS - 1 - i) * 17 - 5
+        if i < state["round"]:
+            pygame.draw.circle(screen, GOLD, (x, 62), 5)
+        else:
+            pygame.draw.circle(screen, (74, 100, 126), (x, 62), 5, 2)
+
+
+def draw_message_strip(state: dict[str, Any]) -> None:
+    rect = pygame.Rect(0, 0, 900, 40)
+    rect.center = (WIDTH // 2, 752)
+    draw_shadow(rect, 20, 10, 90, (0, 5))
+    screen.blit(rounded_gradient(rect.w, rect.h, (16, 40, 66), (8, 22, 40), 20), rect.topleft)
+    pygame.draw.rect(screen, (106, 187, 213), rect, 2, border_radius=20)
+    pygame.draw.circle(screen, PHASE_COLORS.get(state["phase"], GOLD), (rect.x + 24, rect.centery), 6)
+    draw_text(fit_text(state["message"], font_small, rect.w - 80), font_small, (255, 231, 185), rect.centerx + 8, rect.centery)
 
 
 def draw_game() -> None:
+    t = pygame.time.get_ticks() / 1000.0
     state = get_game_state()
-    draw_background()
-    # Header.
-    pygame.draw.rect(screen, (9, 25, 43), (0, 0, WIDTH, 100))
-    pygame.draw.line(screen, (106, 187, 213), (0, 99), (WIDTH, 99), 2)
-    draw_text("CAT FISH GAME", font_title, (255, 222, 147), WIDTH // 2, 35)
-    draw_text("🐱  4 ĐỘI  •  1 BÀN CHƠI  •  AI NHANH HƠN?  🐟", font_small, (204, 229, 241), WIDTH // 2, 76)
-
-    draw_table()
-    draw_team_card(1, WIDTH // 2, 188, state)
-    draw_team_card(2, 1020, 405, state)
-    draw_team_card(3, WIDTH // 2, 625, state)
-    draw_team_card(4, 260, 405, state)
-    draw_fish(state["fish"])
-    draw_center_prompt(state)
-
-    # Central round and phase information.
-    rounded_rect(pygame.Rect(500, 515, 280, 53), (34, 27, 25), 14, (237, 190, 112), 2)
-    draw_text(f"{phase_label(state)}  •  VÒNG {state['round']}/{MAX_ROUNDS}", font_small,
-              (255, 226, 166), WIDTH // 2, 542)
-
-    # Bottom message strip.
-    rounded_rect(pygame.Rect(235, 718, 810, 42), (11, 28, 45), 13, (106, 187, 213), 2)
-    message = state["message"]
-    if len(message) > 76:
-        message = message[:73] + "..."
-    draw_text(message, font_small, (255, 231, 185), WIDTH // 2, 739)
-
-    # Host controls and online count.
-    draw_text(f"ONLINE: {state['online_count']}/4", font_tiny, (184, 232, 206), 18, 112, center=False)
-    draw_text("ENTER: BẮT ĐẦU / CHƠI LẠI     R: VỀ PHÒNG CHỜ     ESC: THOÁT",
-              font_tiny, (191, 202, 216), WIDTH // 2, HEIGHT - 8)
+    timer = phase_timer()
+    phase = state["phase"]
+    draw_background(t)
+    draw_table(t)
+    draw_fish_zone(state, timer, t)
+    for team_id in SEATS:
+        draw_team_card(team_id, state, t)
+    if phase == "waiting":
+        draw_waiting_panel(state, t)
+    elif phase == "countdown":
+        draw_countdown(state, timer, t)
+    elif phase == "question" and state["question"]:
+        draw_question_panel(state, timer)
+    elif phase == "steal":
+        draw_steal_panel(state, timer, t)
+    elif phase == "card_select":
+        draw_card_panel(state, timer, t)
+    elif phase == "round_result":
+        draw_result_panel(state)
+    elif phase == "match_over":
+        draw_match_over_panel(state, t)
+    draw_header(state)
+    draw_message_strip(state)
+    draw_text("ENTER: bắt đầu / chơi lại   •   R: về sảnh chờ   •   F11: toàn màn hình   •   ESC: thoát",
+              font_tiny, (120, 148, 176), WIDTH // 2, HEIGHT - 14)
     pygame.display.flip()
 
 
@@ -1232,13 +1856,12 @@ def start_server() -> None:
     socketio.run(app, host=HOST, port=PORT, debug=False, use_reloader=False,
                  allow_unsafe_werkzeug=True)
 
-
 def main() -> None:
     server_thread = threading.Thread(target=start_server, name="catfish-web-server", daemon=True)
     server_thread.start()
     print(f"CAT FISH server running at http://127.0.0.1:{PORT}")
-    print("Players on the same Wi-Fi can open http://<HOST-LAN-IP>:" + str(PORT))
-    print("Host controls: ENTER = start/replay, R = reset lobby, ESC = quit")
+    print(f"Players on the same Wi-Fi can open {JOIN_URL}")
+    print("Host controls: ENTER = start/replay, R = reset lobby, F11 = fullscreen, ESC = quit")
 
     running = True
     last_emit = 0.0
@@ -1261,6 +1884,8 @@ def main() -> None:
                     broadcast_state()
                 elif event.key == pygame.K_r:
                     reset_to_lobby()
+                elif event.key == pygame.K_F11:
+                    pygame.display.toggle_fullscreen()
 
         now = time.monotonic()
         changed = update_game(now)
